@@ -46,8 +46,9 @@ def stable_trade_group_key(fills: list[dict], ticker: str, instrument_type: str,
                            option_expiry: str | None = None, option_strike: float | None = None,
                            option_type: str | None = None) -> str:
     """Build a stable trade group key from a single position cycle's fills.
-    Uses a hash of all cross-section keys in the cycle so the same economic trade
-    cycle produces the same key regardless of which source's executions remain."""
+    Uses a hash of normalized cross-section keys so the same economic trade
+    cycle produces the same key regardless of source granularity (partial vs aggregated fills).
+    Uses VWAP (volume-weighted average price) for each action group for hash stability across sources with different price granularity."""
     # Sort fills chronologically
     sorted_fills = sorted(fills, key=lambda f: (f.get('iso_date', ''), f.get('time', '')))
     
@@ -55,13 +56,27 @@ def stable_trade_group_key(fills: list[dict], ticker: str, instrument_type: str,
     close_fill = sorted_fills[-1]
     close_date = normalize_date(close_fill.get('iso_date', close_fill.get('date', '')))
     
-    # Create a hash of all cross-section keys in this cycle
-    # This is stable regardless of which source's executions remain after dedup
+    # Group by (date, ticker, action) and compute VWAP for each group
+    # This makes hash stable regardless of partial vs aggregated fills
+    action_groups: dict[tuple, list[dict]] = {}
+    for f in sorted_fills:
+        key = (f.get('iso_date', f.get('date', '')), f.get('ticker', ''), f.get('action', ''))
+        action_groups.setdefault(key, []).append(f)
+    
+    # Create hash from VWAP-normalized keys
     import hashlib
     cross_keys = []
-    for f in sorted_fills:
-        cross_keys.append(_cross_section_key(f))
-    cross_keys.sort()
+    for (date, tkr, action), group in sorted(action_groups.items()):
+        # Compute VWAP for this action group
+        total_qty = sum(f.get('qty', 0) for f in group)
+        if total_qty > 0:
+            vwap = sum(f.get('price', 0) * f.get('qty', 0) for f in group) / total_qty
+        else:
+            vwap = 0.0
+        # Round VWAP to 2 decimal places for stability
+        vwap_rounded = round(vwap, 2)
+        cross_keys.append(f"{date}|{tkr}|{action}|{vwap_rounded}")
+    
     hash_input = '|'.join(cross_keys)
     hash_suffix = hashlib.md5(hash_input.encode()).hexdigest()[:8]
     
@@ -447,18 +462,46 @@ def aggregate_executions(fills: list[dict]) -> dict:
     qty_sold = sum(f['qty'] for f in fills if f['action'] != 'BOT')
     is_open = qty_bot != qty_sold
 
-    if is_open:
-        # Open trade: no realized gain/loss, commissions are the only real cost
+    # Compute P&L using VWAP per action group to handle merged partial/aggregated fills correctly
+    # Group fills by action and compute VWAP for each action
+    action_groups: dict[str, list[dict]] = {}
+    for f in fills:
+        action = f.get('action', '')
+        if action not in action_groups:
+            action_groups[action] = []
+        action_groups[action].append(f)
+
+    gross_pnl = 0.0
+    
+    for action, group in action_groups.items():
+        total_qty = sum(f.get('qty', 0) for f in group)
+        if total_qty == 0:
+            continue
+        vwap = sum(f.get('price', 0.0) * f.get('qty', 0) for f in group) / total_qty
+        group_amount = vwap * total_qty
+        if action == 'BOT':
+            group_amount = -group_amount
+        gross_pnl += group_amount
+    
+    is_open = False
+    qty_bot = sum(f['qty'] for f in fills if f['action'] == 'BOT')
+    qty_sold = sum(f['qty'] for f in fills if f['action'] != 'BOT')
+    if qty_bot != qty_sold:
+        is_open = True
         gross_pnl = 0.0
         net_pnl = 0.0
     else:
-        # Closed trade: sum signed amounts (buys negative, sells positive in AMOUNT col)
-        gross_pnl = sum(f.get('amount', 0.0) for f in fills)
-        net_pnl = gross_pnl - commissions
+        net_pnl = gross_pnl - sum(f.get('commission', 0.0) for f in fills)
 
-    # Serialize executions (drop 'amount' internal field, keep display fields)
+    # Serialize executions (include amount for future P&L calculations)
     execs = []
     for f in fills:
+        mult = 100 if f.get('instrument_type') == 'OPTION' else 1
+        amt = f.get('amount')
+        if amt is None:
+            amt = f.get('price', 0.0) * f.get('qty', 0) * (100 if f.get('instrument_type') == 'OPTION' else 1)
+            if f.get('action') == 'BOT':
+                amt = -amt
         execs.append({
             'date': f.get('iso_date', f.get('date', '')),
             'time': f.get('time', ''),
@@ -467,6 +510,7 @@ def aggregate_executions(fills: list[dict]) -> dict:
             'price': f.get('price', 0.0),
             'commission': f.get('commission', 0.0),
             'source': f.get('source', ''),
+            'amount': round(amt, 2),
         })
 
     return {

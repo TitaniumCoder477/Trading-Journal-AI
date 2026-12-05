@@ -402,7 +402,10 @@ async def import_csv(
     def merge_executions(existing_execs_json: str, new_execs_json: str) -> str:
         """Merge two execution lists, preferring Thinkorswim (more granular).
         For each (date,ticker,action,price), keeps ALL executions from highest-priority source.
-        Lower-priority sources' executions with same key are dropped."""
+        Lower-priority sources' executions with same key are dropped.
+        Uses normalized date (iso_date) and rounded price for cross-source matching.
+        If merging creates an imbalance (open position) that didn't exist in either source,
+        falls back to the higher-priority source's executions."""
         try:
             existing = json.loads(existing_execs_json or '[]')
         except Exception:
@@ -423,6 +426,22 @@ async def import_csv(
             p = get_priority(e)
             by_source.setdefault((p, src), []).append(e)
 
+        # Check if each source individually has balanced positions
+        def is_balanced(execs):
+            qty_bot = sum(e.get('qty', 0) for e in execs if e.get('action') == 'BOT')
+            qty_sold = sum(e.get('qty', 0) for e in execs if e.get('action') != 'BOT')
+            return qty_bot == qty_sold
+
+        existing_balanced = is_balanced(existing)
+        new_balanced = is_balanced(new)
+
+        # Group by source
+        by_source = {}
+        for e in existing + new:
+            src = e.get('source', '')
+            p = get_priority(e)
+            by_source.setdefault((p, src), []).append(e)
+
         # Process sources in priority order
         seen_keys = set()
         merged = []
@@ -430,13 +449,39 @@ async def import_csv(
             source_execs = by_source[(priority, src)]
             # First pass: add all executions from this source that aren't blocked by higher-priority sources
             for e in source_execs:
-                key = f"{e.get('date','')}|{e.get('ticker','')}|{e.get('action','')}|{e.get('price','')}"
+                norm_date = e.get('iso_date') or e.get('date', '')
+                try:
+                    price = round(float(e.get('price', 0)), 4)
+                except (ValueError, TypeError):
+                    price = 0.0
+                key = f"{norm_date}|{e.get('ticker','')}|{e.get('action','')}|{price}"
                 if key not in seen_keys:
                     merged.append(e)
             # Second pass: add all keys from this source to seen_keys (to block lower-priority sources)
             for e in source_execs:
-                key = f"{e.get('date','')}|{e.get('ticker','')}|{e.get('action','')}|{e.get('price','')}"
+                norm_date = e.get('iso_date') or e.get('date', '')
+                try:
+                    price = round(float(e.get('price', 0)), 4)
+                except (ValueError, TypeError):
+                    price = 0.0
+                key = f"{norm_date}|{e.get('ticker','')}|{e.get('action','')}|{price}"
                 seen_keys.add(key)
+
+        # Validate merged result: if both sources were balanced but merged is not,
+        # fall back to higher-priority source
+        def is_balanced_execs(execs):
+            qty_bot = sum(e.get('qty', 0) for e in execs if e.get('action') == 'BOT')
+            qty_sold = sum(e.get('qty', 0) for e in execs if e.get('action') != 'BOT')
+            return qty_bot == qty_sold
+
+        merged_balanced = is_balanced_execs(merged)
+        if existing_balanced and new_balanced and not merged_balanced:
+            # Merging created an imbalance - fall back to higher-priority source
+            # Find the highest-priority source that has executions
+            for priority, src in sorted(by_source.keys()):
+                if by_source[(priority, src)]:
+                    return json.dumps(by_source[(priority, src)])
+
         return json.dumps(merged)
 
     try:
