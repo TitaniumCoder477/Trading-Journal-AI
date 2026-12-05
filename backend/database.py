@@ -47,6 +47,7 @@ def init_db():
             option_type TEXT CHECK(option_type IN ('CALL','PUT',NULL)),
             source TEXT NOT NULL DEFAULT 'imported',
             imported_at TEXT NOT NULL DEFAULT (datetime('now')),
+            ignored INTEGER NOT NULL DEFAULT 0,
             UNIQUE(trade_group, account_id)
         );
 
@@ -143,7 +144,6 @@ def init_db():
         "ALTER TABLE trades ADD COLUMN mfe_pct REAL",
         "ALTER TABLE trades ADD COLUMN mae_pct REAL",
         "ALTER TABLE trades ADD COLUMN exit_efficiency REAL",
-        "ALTER TABLE trades ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0",
     ]:
         try:
             conn.execute(ddl)
