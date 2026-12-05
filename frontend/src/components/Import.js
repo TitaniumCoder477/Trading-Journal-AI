@@ -9,25 +9,29 @@ const BROKERS = [
   { value: 'auto', label: 'Auto-detect' },
   { value: 'thinkorswim', label: 'Thinkorswim (Schwab)' },
   { value: 'ibkr', label: 'Interactive Brokers (IBKR)' },
+  { value: 'schwab', label: 'Schwab Online' },
 ];
 
 const BROKER_HELP = {
-  auto: 'Pick a broker above, or leave Auto-detect and the importer will recognise a Thinkorswim account statement or an IBKR Activity Statement.',
+  auto: 'Pick a broker above, or leave Auto-detect and the importer will recognise a Thinkorswim account statement, an IBKR Activity Statement, or a Schwab Online transaction export.',
   thinkorswim: <>Export from Thinkorswim desktop: <em>Monitor → Account Statement → export icon → Export to File (CSV)</em></>,
   ibkr: <>Export from IBKR Client Portal: <em>Performance &amp; Reports → Statements → Activity → pick the period → Download as CSV</em></>,
+  schwab: <>Export from Schwab.com: <em>Accounts → History & Statements → Transactions → Export to CSV</em></>,
 };
 
 const BROKER_DROP_LABEL = {
-  auto: 'Drop your broker CSV (Thinkorswim or IBKR)',
+  auto: 'Drop your broker CSV (Thinkorswim, IBKR, or Schwab)',
   thinkorswim: 'Drop Thinkorswim account statement CSV',
   ibkr: 'Drop IBKR Activity Statement CSV',
+  schwab: 'Drop Schwab Online transactions CSV',
 };
 
 // Map the free-text broker stored on an account to a dropdown value.
 function brokerFromAccount(account) {
   const b = (account?.broker || '').toLowerCase();
   if (/ibkr|interactive/.test(b)) return 'ibkr';
-  if (/thinkorswim|tos|schwab/.test(b)) return 'thinkorswim';
+  if (/thinkorswim|tos/.test(b)) return 'thinkorswim';
+  if (/schwab/.test(b) && !/thinkorswim|tos/.test(b)) return 'schwab';
   return 'auto';
 }
 

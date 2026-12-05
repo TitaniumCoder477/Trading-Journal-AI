@@ -1127,6 +1127,120 @@ def parse_ibkr_trades_section(records: list[dict[str, str]]) -> list[dict]:
     return executions
 
 
+def parse_schwab_option_symbol(symbol: str) -> dict | None:
+    """
+    Parse Schwab option symbol format:
+    'TICKER MM/DD/YYYY STRIKE C/P'
+    Example: 'IREN 05/30/2025 10.00 C'
+    """
+    s = symbol.strip().upper()
+    # Pattern: TICKER MM/DD/YYYY STRIKE C/P
+    # Ticker can have dots (e.g., BRK.B)
+    m = re.match(r'^([A-Z.]+)\s+(\d{1,2})/(\d{1,2})/(\d{4})\s+([\d.]+)\s+([CP])$', s)
+    if not m:
+        return None
+    ticker, month, day, year, strike, cp = m.groups()
+    return {
+        'ticker': ticker,
+        'option_expiry': f"{int(year):04d}-{int(month):02d}-{int(day):02d}",
+        'option_strike': float(strike),
+        'option_type': 'CALL' if cp == 'C' else 'PUT',
+    }
+
+
+def parse_schwab_csv(content: str, account_id: int, conn=None) -> tuple[list[dict], int]:
+    """
+    Schwab Online transactions CSV parse pipeline.
+    Flat CSV with headers: Date,Action,Symbol,Description,Quantity,Price,Fees & Comm,Amount
+    Actions to import: Buy, Sell, Sell to Open, Buy to Close
+    """
+    content = content.lstrip('﻿')
+    reader = csv.DictReader(io.StringIO(content))
+    
+    executions = []
+    
+    for row in reader:
+        action = row.get('Action', '').strip()
+        if action not in ('Buy', 'Sell', 'Sell to Open', 'Buy to Close', 'Sell Short'):
+            continue
+        
+        symbol = row.get('Symbol', '').strip().upper()
+        if not symbol:
+            continue
+        
+        qty_str = row.get('Quantity', '').strip().replace(',', '')
+        try:
+            qty = int(qty_str)
+        except ValueError:
+            continue
+        if qty == 0:
+            continue
+        
+        price_str = row.get('Price', '').strip().replace('$', '').replace(',', '')
+        try:
+            price = float(price_str) if price_str else 0.0
+        except ValueError:
+            continue
+        
+        fee_str = row.get('Fees & Comm', '').strip().replace('$', '').replace(',', '')
+        commission = abs(clean_amount(fee_str)) if fee_str else 0.0
+        
+        amount_str = row.get('Amount', '').strip()
+        amount = clean_amount(amount_str)
+        
+        date_val = row.get('Date', '').strip()
+        iso_date = normalize_date(date_val)
+        
+        # Schwab CSV doesn't have a time column
+        time_val = ''
+        
+        # Determine instrument type and parse options
+        if action in ('Sell to Open', 'Buy to Close'):
+            # Option trade
+            parsed_opt = parse_schwab_option_symbol(symbol)
+            if not parsed_opt:
+                continue
+            instrument_type = 'OPTION'
+            option_expiry = parsed_opt['option_expiry']
+            option_strike = parsed_opt['option_strike']
+            option_type = parsed_opt['option_type']
+            ticker = parsed_opt['ticker']
+        else:
+            # Stock trade
+            instrument_type = 'STOCK'
+            option_expiry = None
+            option_strike = None
+            option_type = None
+            ticker = symbol
+        
+        # Map action: Buy/Sell to Open -> BOT, Sell/Buy to Close/Sell Short -> SOLD
+        if action in ('Buy', 'Sell to Open'):
+            exec_action = 'BOT'
+        else:
+            exec_action = 'SOLD'
+        
+        multiplier = 100 if instrument_type == 'OPTION' else 1
+        
+        executions.append({
+            'action': exec_action,
+            'qty': qty,
+            'ticker': ticker,
+            'price': price,
+            'instrument_type': instrument_type,
+            'option_expiry': option_expiry,
+            'option_strike': option_strike,
+            'option_type': option_type,
+            'date': date_val,
+            'iso_date': iso_date,
+            'time': time_val,
+            'amount': round(amount, 2),
+            'commission': round(commission, 2),
+            'raw_description': f"{action} {qty} {symbol} @{price}",
+        })
+    
+    return build_trades_from_executions(executions, account_id, conn)
+
+
 def parse_ibkr_csv(content: str, account_id: int, conn=None) -> tuple[list[dict], int]:
     """
     IBKR Activity Statement CSV parse pipeline (Client Portal -> Performance &
@@ -1152,11 +1266,13 @@ def parse_ibkr_csv(content: str, account_id: int, conn=None) -> tuple[list[dict]
 BROKER_PARSERS = {
     'thinkorswim': parse_thinkorswim_csv,
     'ibkr': parse_ibkr_csv,
+    'schwab': parse_schwab_csv,
 }
 
 BROKER_LABELS = {
     'thinkorswim': 'Thinkorswim',
     'ibkr': 'Interactive Brokers',
+    'schwab': 'Schwab Online',
 }
 
 
@@ -1173,6 +1289,9 @@ def detect_broker(content: str) -> str | None:
     if ('CASH BALANCE' in upper or 'ACCOUNT STATEMENT' in upper
             or 'ACCOUNT TRADE HISTORY' in upper or 'FUTURES STATEMENTS' in upper):
         return 'thinkorswim'
+    # Schwab Online: flat CSV with specific headers
+    if '"Date","Action","Symbol","Description","Quantity","Price","Fees & Comm","Amount"' in content:
+        return 'schwab'
     return None
 
 
