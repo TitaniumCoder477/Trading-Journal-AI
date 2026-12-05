@@ -48,6 +48,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
   const [instrType, setInstrType] = useState('');
   const [dateFrom, setDateFrom] = useState(initialDateFrom);
   const [dateTo, setDateTo] = useState(initialDateTo);
+  const [ignoredFilter, setIgnoredFilter] = useState('active'); // 'active' | 'ignored' | 'all'
 
   // A slow reply from an earlier filter must not overwrite the newest one.
   const loadRun = useRef(0);
@@ -62,6 +63,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
       if (instrType) params.instrument_type = instrType;
       if (dateFrom) params.date_from = dateFrom;
       if (dateTo) params.date_to = dateTo;
+      if (ignoredFilter !== 'active') params.ignored = ignoredFilter; // 'active' is default on server
       const res = await tradesApi.list(params);
       if (run !== loadRun.current) return;
       setTrades(res.data);
@@ -71,7 +73,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
     } finally {
       if (run === loadRun.current) setLoading(false);
     }
-  }, [accountId, ticker, instrType, dateFrom, dateTo]);
+  }, [accountId, ticker, instrType, dateFrom, dateTo, ignoredFilter]);
 
   useEffect(() => { load(); setPage(1); }, [load]);
 
@@ -103,9 +105,11 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
     return sortDir === 'asc' ? cmp : -cmp;
   });
 
-  const totalNet = trades.reduce((s, t) => s + (t.net_pnl || 0), 0);
-  const winners = trades.filter(t => (t.net_pnl || 0) > 0).length;
-  const winRate = trades.length ? (winners / trades.length * 100).toFixed(1) : 0;
+  // KPIs should respect the ignored filter: when 'active', only count non-ignored trades
+  const activeTrades = ignoredFilter === 'active' ? trades.filter(t => !t.ignored) : trades;
+  const totalNet = activeTrades.reduce((s, t) => s + (t.net_pnl || 0), 0);
+  const winners = activeTrades.filter(t => (t.net_pnl || 0) > 0).length;
+  const winRate = activeTrades.length ? (winners / activeTrades.length * 100).toFixed(1) : 0;
 
   const paginated = sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
   const totalPages = Math.ceil(sorted.length / PAGE_SIZE);
@@ -171,11 +175,24 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
           <label className="field-label" htmlFor="tv-to">To</label>
           <input id="tv-to" type="date" value={dateTo} onChange={e => setDateTo(e.target.value)} style={{ width: 160 }} />
         </div>
-        {(ticker || instrType || dateFrom || dateTo) && (
+        <div>
+          <label className="field-label" htmlFor="tv-ignored">Ignored</label>
+          <select
+            id="tv-ignored"
+            value={ignoredFilter}
+            onChange={e => { setIgnoredFilter(e.target.value); setPage(1); }}
+            style={{ width: 130 }}
+          >
+            <option value="active">Active</option>
+            <option value="ignored">Ignored</option>
+            <option value="all">All</option>
+          </select>
+        </div>
+        {(ticker || instrType || dateFrom || dateTo || ignoredFilter !== 'active') && (
           <button
             type="button"
             className="btn btn-ghost"
-            onClick={() => { setTicker(''); setInstrType(''); setDateFrom(''); setDateTo(''); }}
+            onClick={() => { setTicker(''); setInstrType(''); setDateFrom(''); setDateTo(''); setIgnoredFilter('active'); }}
           >
             Clear
           </button>
@@ -201,6 +218,7 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
                 <th>Setup / Strategy</th>
                 <th title="MFE / MAE / exit efficiency: best gain reached, worst loss reached, and the share of the move you captured">MFE / MAE / Exit</th>
                 {sortTh('r_multiple', 'R', 'num')}
+                <th title="Ignored trades (🚫 = hidden from views)"><span style={{fontSize: 16}}>🚫</span></th>
                 <th><span className="sr-only">Expand</span></th>
               </tr>
             </thead>
@@ -208,14 +226,14 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
               {loading ? (
                 [...Array(5)].map((_, i) => (
                   <tr key={i}>
-                    {[...Array(9)].map((_, j) => (
+                    {[...Array(10)].map((_, j) => (
                       <td key={j}><div className="skeleton" style={{ height: 16, width: '80%' }} /></td>
                     ))}
                   </tr>
                 ))
               ) : paginated.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="empty">
+                  <td colSpan={10} className="empty">
                     No trades found. Import a CSV to get started.
                   </td>
                 </tr>
@@ -230,6 +248,10 @@ export default function Trades({ accountId, initialDateFrom = '', initialDateTo 
                     onOpenDetail={(t) => onOpenDetail(t, paginated)}
                     customSetups={customSetups}
                     onCustomSetupsChanged={reloadCustomSetups}
+                    ignoredFilter={ignoredFilter}
+                    onToggleIgnored={(id, ignored) => tradesApi.toggleIgnored(id, ignored).then(res => {
+                      setTrades(prev => prev.map(t => t.id === id ? { ...t, ignored: res.data.ignored } : t));
+                    })}
                   />
                 ))
               )}

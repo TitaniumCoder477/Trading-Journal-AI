@@ -25,7 +25,7 @@ const TAG_CLASS = {
   mistake: 'neg', emotion: 'caution', outcome: 'accent', source: '',
 };
 
-export default function TradeRow({ trade, openTime, onEdit, onDeleted, onOpenDetail, customSetups = [], onCustomSetupsChanged }) {
+export default function TradeRow({ trade, openTime, onEdit, onDeleted, onOpenDetail, customSetups = [], onCustomSetupsChanged, ignoredFilter = 'active', onToggleIgnored }) {
   const [expanded, setExpanded] = useState(false);
   const [analysis, setAnalysis] = useState(null);
   const [tags, setTags] = useState([]);
@@ -35,6 +35,7 @@ export default function TradeRow({ trade, openTime, onEdit, onDeleted, onOpenDet
 
   const pnl = trade.net_pnl ?? 0;
   const pnlTone = pnl > 0 ? 'pos' : pnl < 0 ? 'neg' : '';
+  const isIgnored = trade.ignored === 1;
 
   const loadAnalysis = async () => {
     if (analysis !== null || loadingAnalysis) return;
@@ -255,6 +256,8 @@ export default function TradeRow({ trade, openTime, onEdit, onDeleted, onOpenDet
 
   const side = (trade.side || '').toUpperCase();
 
+  const rowStyle = isIgnored ? { opacity: 0.45, textDecoration: 'line-through' } : {};
+
   return (
     <>
       <tr
@@ -262,6 +265,7 @@ export default function TradeRow({ trade, openTime, onEdit, onDeleted, onOpenDet
         onClick={handleExpand}
         tabIndex={0}
         aria-expanded={expanded}
+        style={rowStyle}
         onKeyDown={e => {
           if (e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleExpand(); }
@@ -296,18 +300,42 @@ export default function TradeRow({ trade, openTime, onEdit, onDeleted, onOpenDet
             {expanded ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
           </span>
         </td>
+        <td style={{ textAlign: 'center', width: 40 }}>
+          {ignoredFilter !== 'ignored' && (
+            <input
+              type="checkbox"
+              checked={isIgnored}
+              onChange={(e) => e.target.checked ? onToggleIgnored?.(trade.id, true) : onToggleIgnored?.(trade.id, false)}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+              title={isIgnored ? 'Restore trade' : 'Mark as ignored'}
+              aria-label={isIgnored ? 'Restore trade' : 'Mark as ignored'}
+            />
+          )}
+        </td>
       </tr>
 
       {expanded && (
-        <tr className="row-expanded">
-          <td colSpan={9} style={{ background: 'var(--surface-inset)', padding: 0 }}>
+        <tr className="row-expanded" style={rowStyle}>
+          <td colSpan={10} style={{ background: 'var(--surface-inset)', padding: 0 }}>
             <div style={{ padding: '20px 24px', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 24 }}>
 
               {/* Left: AI Analysis */}
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
                   <h3 className="section-title" style={{ fontSize: 16 }}>Trade Analysis</h3>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    {isIgnored && (
+                      <span className="chip neg" style={{ fontSize: 11, padding: '2px 8px' }}>🚫 Ignored</span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={(e) => { e.stopPropagation(); onToggleIgnored?.(trade.id, !isIgnored); }}
+                      title={isIgnored ? 'Restore trade' : 'Mark as ignored'}
+                    >
+                      {isIgnored ? '↩ Restore' : '🚫 Ignore'}
+                    </button>
                     {onOpenDetail && (
                       <button type="button" className="btn btn-primary btn-sm" onClick={(e) => { e.stopPropagation(); onOpenDetail(trade); }}>
                         <ExternalLink size={13} /> Details

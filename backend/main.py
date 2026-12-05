@@ -399,28 +399,86 @@ async def import_csv(
     imported = 0
     errors = []
 
+    def merge_executions(existing_execs_json: str, new_execs_json: str) -> str:
+        """Merge two execution lists, preferring Thinkorswim (more granular).
+        For each (date,ticker,action,price), keeps ALL executions from highest-priority source.
+        Lower-priority sources' executions with same key are dropped."""
+        try:
+            existing = json.loads(existing_execs_json or '[]')
+        except Exception:
+            existing = []
+        try:
+            new = json.loads(new_execs_json or '[]')
+        except Exception:
+            new = []
+
+        source_priority = {'thinkorswim': 0, 'ibkr': 1, 'schwab': 2}
+        def get_priority(e):
+            return source_priority.get(e.get('source', ''), 99)
+
+        # Group by source
+        by_source = {}
+        for e in existing + new:
+            src = e.get('source', '')
+            p = get_priority(e)
+            by_source.setdefault((p, src), []).append(e)
+
+        # Process sources in priority order
+        seen_keys = set()
+        merged = []
+        for priority, src in sorted(by_source.keys()):
+            source_execs = by_source[(priority, src)]
+            # First pass: add all executions from this source that aren't blocked by higher-priority sources
+            for e in source_execs:
+                key = f"{e.get('date','')}|{e.get('ticker','')}|{e.get('action','')}|{e.get('price','')}"
+                if key not in seen_keys:
+                    merged.append(e)
+            # Second pass: add all keys from this source to seen_keys (to block lower-priority sources)
+            for e in source_execs:
+                key = f"{e.get('date','')}|{e.get('ticker','')}|{e.get('action','')}|{e.get('price','')}"
+                seen_keys.add(key)
+        return json.dumps(merged)
+
     try:
         for trade in trades:
             try:
-                conn.execute("""
-                    INSERT INTO trades
-                        (account_id, trade_group, date, ticker, instrument_type, side,
-                         gross_pnl, net_pnl, commissions, executions,
-                         option_expiry, option_strike, option_type, source)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(trade_group, account_id) DO UPDATE SET
-                        gross_pnl=excluded.gross_pnl,
-                        net_pnl=excluded.net_pnl,
-                        commissions=excluded.commissions,
-                        executions=excluded.executions,
-                        imported_at=datetime('now')
-                """, (
-                    trade['account_id'], trade['trade_group'], trade['date'],
-                    trade['ticker'], trade['instrument_type'], trade['side'],
-                    trade['gross_pnl'], trade['net_pnl'], trade['commissions'],
-                    trade['executions'], trade['option_expiry'],
-                    trade['option_strike'], trade['option_type'], trade['source'],
-                ))
+                # Check if trade already exists
+                existing = conn.execute(
+                    "SELECT executions FROM trades WHERE trade_group=? AND account_id=?",
+                    (trade['trade_group'], account_id)
+                ).fetchone()
+
+                if existing:
+                    # Merge executions, preferring TOS
+                    merged_execs = merge_executions(existing['executions'], trade['executions'])
+                    # Re-aggregate P&L from merged executions
+                    from csv_parser import aggregate_executions
+                    merged_execs_list = json.loads(merged_execs)
+                    agg = aggregate_executions(merged_execs_list)
+
+                    conn.execute("""
+                        UPDATE trades SET
+                            gross_pnl=?, net_pnl=?, commissions=?, executions=?,
+                            imported_at=datetime('now')
+                        WHERE trade_group=? AND account_id=?
+                    """, (
+                        agg['gross_pnl'], agg['net_pnl'], agg['commissions'],
+                        merged_execs, trade['trade_group'], account_id
+                    ))
+                else:
+                    conn.execute("""
+                        INSERT INTO trades
+                            (account_id, trade_group, date, ticker, instrument_type, side,
+                             gross_pnl, net_pnl, commissions, executions,
+                             option_expiry, option_strike, option_type, source)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, (
+                        trade['account_id'], trade['trade_group'], trade['date'],
+                        trade['ticker'], trade['instrument_type'], trade['side'],
+                        trade['gross_pnl'], trade['net_pnl'], trade['commissions'],
+                        trade['executions'], trade['option_expiry'],
+                        trade['option_strike'], trade['option_type'], trade['source'],
+                    ))
                 imported += 1
             except Exception as e:
                 errors.append({"trade_group": trade.get('trade_group'), "error": str(e)})
@@ -490,6 +548,7 @@ def list_trades(
     ticker: str | None = Query(None),
     open_only: bool = Query(False),
     limit: int | None = Query(None),
+    ignored: str = Query('active'),  # 'active' | 'ignored' | 'all'
     conn: sqlite3.Connection = Depends(get_connection),
 ):
     sql = """
@@ -517,6 +576,12 @@ def list_trades(
         sql += " AND t.ticker LIKE ?"
         params.append(f"%{ticker.upper()}%")
 
+    if ignored == 'active':
+        sql += " AND t.ignored = 0"
+    elif ignored == 'ignored':
+        sql += " AND t.ignored = 1"
+    # 'all' = no filter
+
     sql += " ORDER BY t.date DESC, t.imported_at DESC"
     if limit is not None and not open_only:
         sql += f" LIMIT {int(limit)}"
@@ -537,6 +602,27 @@ def list_trades(
         result = result[:limit]
 
     return result
+
+
+class IgnoredToggle(BaseModel):
+    ignored: bool
+
+
+@app.patch("/api/trades/{trade_id}/ignored")
+def toggle_ignored(
+    trade_id: int,
+    body: IgnoredToggle,
+    conn: sqlite3.Connection = Depends(get_connection),
+):
+    row = conn.execute("SELECT id, ignored FROM trades WHERE id=?", (trade_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Trade not found")
+
+    new_ignored = 1 if body.ignored else 0
+    conn.execute("UPDATE trades SET ignored=? WHERE id=?", (new_ignored, trade_id))
+    conn.commit()
+
+    return {"id": trade_id, "ignored": new_ignored, "message": "Trade ignored" if new_ignored else "Trade restored"}
 
 
 @app.post("/api/trades", status_code=201)
@@ -893,6 +979,7 @@ def get_kpis(
     account_id: int | None = Query(None),
     date_from: str | None = Query(None),
     date_to: str | None = Query(None),
+    ignored: str = Query('active'),  # 'active' | 'ignored' | 'all'
     conn: sqlite3.Connection = Depends(get_connection),
 ):
     sql = "SELECT * FROM trades WHERE 1=1"
@@ -907,6 +994,10 @@ def get_kpis(
     if date_to:
         sql += " AND date <= ?"
         params.append(date_to)
+    if ignored == 'active':
+        sql += " AND ignored = 0"
+    elif ignored == 'ignored':
+        sql += " AND ignored = 1"
 
     rows = conn.execute(sql + " ORDER BY date", params).fetchall()
     trades = [row_to_dict(r) for r in rows]

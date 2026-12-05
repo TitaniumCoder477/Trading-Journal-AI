@@ -118,6 +118,7 @@ def init_db():
 
         CREATE INDEX IF NOT EXISTS idx_trades_account_date ON trades(account_id, date);
         CREATE INDEX IF NOT EXISTS idx_trades_group ON trades(trade_group);
+        CREATE INDEX IF NOT EXISTS idx_trades_ignored ON trades(account_id, ignored);
         CREATE INDEX IF NOT EXISTS idx_analysis_group ON trade_analysis(trade_group);
         CREATE INDEX IF NOT EXISTS idx_tags_group ON trade_tags(trade_group);
     """)
@@ -142,6 +143,7 @@ def init_db():
         "ALTER TABLE trades ADD COLUMN mfe_pct REAL",
         "ALTER TABLE trades ADD COLUMN mae_pct REAL",
         "ALTER TABLE trades ADD COLUMN exit_efficiency REAL",
+        "ALTER TABLE trades ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0",
     ]:
         try:
             conn.execute(ddl)

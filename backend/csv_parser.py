@@ -32,12 +32,44 @@ def normalize_date(date_str: str) -> str:
 def trade_group_key(date_str: str, ticker: str, instrument_type: str, seq: int,
                     option_expiry: str | None = None, option_strike: float | None = None,
                     option_type: str | None = None) -> str:
-    """Build trade group key. Options include contract details to avoid collisions."""
-    base = f"{date_str}_{ticker}_{instrument_type}"
+    """Build trade group key. Options include contract details to avoid collisions.
+    Uses normalized date (YYYY-MM-DD) so keys match across brokers with different date formats."""
+    iso_date = normalize_date(date_str)
+    base = f"{iso_date}_{ticker}_{instrument_type}"
     if instrument_type == 'OPTION' and option_expiry:
         strike = int(option_strike) if option_strike and float(option_strike) == int(float(option_strike)) else (option_strike or 0)
         base += f"_{option_expiry}_{strike}_{option_type or ''}"
     return f"{base}_{seq}"
+
+
+def stable_trade_group_key(fills: list[dict], ticker: str, instrument_type: str,
+                           option_expiry: str | None = None, option_strike: float | None = None,
+                           option_type: str | None = None) -> str:
+    """Build a stable trade group key from a single position cycle's fills.
+    Uses a hash of all cross-section keys in the cycle so the same economic trade
+    cycle produces the same key regardless of which source's executions remain."""
+    # Sort fills chronologically
+    sorted_fills = sorted(fills, key=lambda f: (f.get('iso_date', ''), f.get('time', '')))
+    
+    # Last fill = close
+    close_fill = sorted_fills[-1]
+    close_date = normalize_date(close_fill.get('iso_date', close_fill.get('date', '')))
+    
+    # Create a hash of all cross-section keys in this cycle
+    # This is stable regardless of which source's executions remain after dedup
+    import hashlib
+    cross_keys = []
+    for f in sorted_fills:
+        cross_keys.append(_cross_section_key(f))
+    cross_keys.sort()
+    hash_input = '|'.join(cross_keys)
+    hash_suffix = hashlib.md5(hash_input.encode()).hexdigest()[:8]
+    
+    base = f"{close_date}_{ticker}_{instrument_type}_{hash_suffix}"
+    if instrument_type == 'OPTION' and option_expiry:
+        strike = int(option_strike) if option_strike and float(option_strike) == int(float(option_strike)) else (option_strike or 0)
+        base += f"_{option_expiry}_{strike}_{option_type or ''}"
+    return base
 
 
 def parse_option_description(description: str) -> dict | None:
@@ -386,6 +418,7 @@ def parse_trade_history_section(rows: list[list[str]]) -> list[dict]:
             'time': time_part,
             'amount': round(amount, 2),
             'commission': 0.0,
+            'source': 'thinkorswim',
         })
 
     return executions
@@ -433,6 +466,7 @@ def aggregate_executions(fills: list[dict]) -> dict:
             'qty': f.get('qty', 0),
             'price': f.get('price', 0.0),
             'commission': f.get('commission', 0.0),
+            'source': f.get('source', ''),
         })
 
     return {
@@ -509,6 +543,7 @@ def parse_cash_balance_section(rows: list[list[str]], date_filter: str | None = 
             'amount': amount,
             'commission': total_commission,
             'raw_description': desc,
+            'source': 'thinkorswim',
         })
         executions.append(parsed)
 
@@ -569,6 +604,7 @@ def parse_futures_section_rows(rows: list[list[str]]) -> list[dict]:
             'amount': amount,
             'commission': total_commission,
             'raw_description': desc,
+            'source': 'thinkorswim',
         })
         executions.append(parsed)
 
@@ -646,12 +682,10 @@ def group_executions_by_position(executions: list[dict]) -> tuple[dict, dict]:
         instr = key_tuple[1]
 
         position = 0
-        seq = 0
         current_fills: list[dict] = []
 
         for fill in fills:
             if _is_flat(position):
-                seq += 1
                 current_fills = []
                 position = 0
 
@@ -664,22 +698,23 @@ def group_executions_by_position(executions: list[dict]) -> tuple[dict, dict]:
             current_fills.append(fill)
 
             if _is_flat(position):
-                close_date = current_fills[-1]['date']
-                key = trade_group_key(close_date, ticker, instr, seq,
-                                      current_fills[0].get('option_expiry'),
-                                      current_fills[0].get('option_strike'),
-                                      current_fills[0].get('option_type'))
+                key = stable_trade_group_key(current_fills, ticker, instr,
+                                             current_fills[0].get('option_expiry'),
+                                             current_fills[0].get('option_strike'),
+                                             current_fills[0].get('option_type'))
                 groups[key] = list(current_fills)
+                # For group_meta, use the close date from the last fill
+                close_date = current_fills[-1]['date']
                 group_meta[key] = _make_group_meta(close_date, ticker, instr, current_fills)
 
         # Open/unclosed position — use date of the most recent fill
         if current_fills and not _is_flat(position):
-            last_date = current_fills[-1]['date']
-            key = trade_group_key(last_date, ticker, instr, seq,
-                                  current_fills[0].get('option_expiry'),
-                                  current_fills[0].get('option_strike'),
-                                  current_fills[0].get('option_type'))
+            key = stable_trade_group_key(current_fills, ticker, instr,
+                                         current_fills[0].get('option_expiry'),
+                                         current_fills[0].get('option_strike'),
+                                         current_fills[0].get('option_type'))
             groups[key] = list(current_fills)
+            last_date = current_fills[-1]['date']
             group_meta[key] = _make_group_meta(last_date, ticker, instr, current_fills)
 
     return groups, group_meta
@@ -914,6 +949,69 @@ def build_trades_from_executions(all_executions: list[dict], account_id: int, co
     return trades, skipped
 
 
+def dedupe_trades_across_sources(trades_list: list[dict]) -> tuple[list[dict], int]:
+    """Deduplicate trades from multiple sources by matching stable trade_group keys.
+    Parses each source's trades separately, then merges trades with matching keys.
+    Prefers Thinkorswim executions (more granular) when merging.
+    """
+    if not trades_list:
+        return [], 0
+    
+    skipped = 0
+    source_priority = {'thinkorswim': 0, 'ibkr': 1, 'schwab': 2}
+    
+    def get_source(t):
+        try:
+            execs = json.loads(t['executions'])
+            return source_priority.get(execs[0].get('source', '') if execs else '', 99)
+        except Exception:
+            return 99
+    
+    # Group trades by their stable trade_group key
+    from collections import defaultdict
+    trades_by_key = defaultdict(list)
+    for t in trades_list:
+        trades_by_key[t['trade_group']].append(t)
+    
+    deduped = []
+    for key, trade_list in trades_by_key.items():
+        if len(trade_list) == 1:
+            deduped.append(trade_list[0])
+        else:
+            # Sort by source priority (prefer Thinkorswim)
+            trade_list.sort(key=get_source)
+            primary = trade_list[0]
+            
+            # Merge executions from all duplicates
+            all_execs = []
+            for t in trade_list:
+                try:
+                    all_execs.extend(json.loads(t['executions']))
+                except Exception:
+                    pass
+            
+            # Dedup executions by cross-section key (prefer first source)
+            seen_cross = set()
+            unique_execs = []
+            for ex in all_execs:
+                ck = _cross_section_key(ex)
+                if ck not in seen_cross:
+                    seen_cross.add(ck)
+                    unique_execs.append(ex)
+            
+            # Re-aggregate with merged executions
+            agg = aggregate_executions(unique_execs)
+            merged = dict(primary)
+            merged['executions'] = agg['executions']
+            merged['gross_pnl'] = agg['gross_pnl']
+            merged['net_pnl'] = agg['net_pnl']
+            merged['commissions'] = agg['commissions']
+            deduped.append(merged)
+            skipped += len(trade_list) - 1
+    
+    return deduped, skipped
+
+
 # ── Interactive Brokers (IBKR) Activity Statement ─────────────────────────────
 #
 # IBKR's Activity Statement CSV is one flat file where every line is prefixed
@@ -1122,6 +1220,7 @@ def parse_ibkr_trades_section(records: list[dict[str, str]]) -> list[dict]:
             'amount': round(proceeds, 2),
             'commission': round(commission, 2),
             'raw_description': f"{action} {qty} {symbol} @{price}",
+            'source': 'ibkr',
         })
 
     return executions
@@ -1221,6 +1320,12 @@ def parse_schwab_csv(content: str, account_id: int, conn=None) -> tuple[list[dic
         
         multiplier = 100 if instrument_type == 'OPTION' else 1
         
+        # Calculate gross amount (price * qty * multiplier), signed by action
+        # Schwab CSV "Amount" column is net of commission; we need gross for correct P&L calc
+        gross_amount = price * qty * multiplier
+        if exec_action == 'BOT':
+            gross_amount = -gross_amount
+        
         executions.append({
             'action': exec_action,
             'qty': qty,
@@ -1233,9 +1338,10 @@ def parse_schwab_csv(content: str, account_id: int, conn=None) -> tuple[list[dic
             'date': date_val,
             'iso_date': iso_date,
             'time': time_val,
-            'amount': round(amount, 2),
+            'amount': round(gross_amount, 2),
             'commission': round(commission, 2),
             'raw_description': f"{action} {qty} {symbol} @{price}",
+            'source': 'schwab',
         })
     
     return build_trades_from_executions(executions, account_id, conn)

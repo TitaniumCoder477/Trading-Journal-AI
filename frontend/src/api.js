@@ -29,6 +29,7 @@ export const tradesApi = {
   addExecution: (id, data) => api.post(`/api/trades/${id}/executions`, data),
   updateExecution: (id, idx, data) => api.put(`/api/trades/${id}/executions/${idx}`, data),
   deleteExecution: (id, idx) => api.delete(`/api/trades/${id}/executions/${idx}`),
+  toggleIgnored: (id, ignored) => api.patch(`/api/trades/${id}/ignored`, { ignored }),
 };
 
 export const importApi = {
